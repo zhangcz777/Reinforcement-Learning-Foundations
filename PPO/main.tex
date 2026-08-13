@@ -1,0 +1,272 @@
+\documentclass{article}
+\usepackage[utf8]{inputenc}
+\usepackage{xeCJK}% 导入xeCJK宏包，用于支持中文
+\usepackage[UTF8]{CJKutf8}  % 支持 UTF-8 编码
+\usepackage{xcolor} 
+\usepackage{xeCJK}         % 用于中文排版
+\usepackage[normalem]{ulem}
+\usepackage[UTF8]{CJKutf8}
+%\setCJKmainfont{Adobe Heiti Std}
+\setlength{\parindent}{0pt}
+\usepackage{float}
+\usepackage{lmodern}
+\usepackage{amsmath}%支持矩阵
+\usepackage{amssymb}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{mathrsfs}
+\usepackage{geometry} % 导入geometry宏包以调整页边距
+\usepackage{listings} %导入listings宏包以插入代码
+\usepackage{xcolor}
+\usepackage{tcolorbox}
+\lstset{
+    backgroundcolor=\color{white},   % 背景色
+    basicstyle=\ttfamily\footnotesize,    % 字体设置
+    breaklines=true,                      % 自动换行
+    columns=flexible,                     % 列宽自适应
+    keywordstyle=\color{blue},            % 关键字颜色
+    commentstyle=\color{green!50!black},  % 注释颜色
+    stringstyle=\color{red},              % 字符串颜色
+    showstringspaces=false,               % 不显示字符串中的空格
+    captionpos=b,                         % 标题位置在下
+    frame=single,                         % 给代码加框
+    numbers=left,                         % 行号位置
+    numberstyle=\tiny\color{gray},        % 行号样式
+    stepnumber=1                          % 行号递增方式
+}
+\usepackage{graphicx}  % 加载graphicx宏包
+\usepackage{minted}
+% 设置页边距
+\geometry{
+    a4paper, % 设置纸张大小为A4
+    left=3cm, % 左边距
+    right=3cm, % 右边距
+    top=1.5cm, % 上边距
+    bottom=2.5cm % 下边距
+}
+
+\title{PPO 与 SAC 实验报告}
+\author{LAMDA-5}
+\date{\today}
+
+\begin{document}
+\maketitle
+本次实验的目标是实现并分析两类经典深度强化学习算法：\textbf{PPO（Proximal Policy Optimization，https://arxiv.org/abs/1707.06347）} 与 \textbf{SAC（Soft Actor-Critic，https://arxiv.org/abs/1801.01290）}。PPO 是一种 on-policy 策略梯度方法，通过 clipped surrogate objective 限制单次策略更新幅度；SAC 是一种 off-policy 最大熵强化学习方法，在优化回报的同时显式鼓励策略保持足够熵，从而提升探索能力和训练稳定性。
+
+\section{PPO 实验报告}
+
+\subsection{代码补全}
+请\textbf{补全文件 /algorithm/ppo.py 中的 TODO 部分}，包括 \textbf{\_update\_with\_minibatch} 和 \textbf{\_update\_policy} 两个核心函数。完成后，请结合代码回答下述问题：
+
+\begin{enumerate}
+    \item PPO clipped surrogate objective 的具体实现公式是什么？请解释 clip 操作如何限制策略更新幅度，以及它为什么可以缓解策略更新过大的问题。
+    \item entropy loss 在 PPO 中起什么作用？当 entropy\_coef 过大或过小时，可能分别带来什么影响？
+    \item 在 \_update\_policy 中，请解释为什么trajectory中需要使用mask去除padding的无效transition而rollout中不需要。
+    \item advantage normalization 的实现位置在哪里？它会改变策略梯度的方向吗？为什么通常可以提升训练稳定性？
+    \item 请列出你最终实现的 PPO 总 loss，并说明 actor loss、critic loss、entropy loss 在总目标中的符号和权重。
+\end{enumerate}
+
+\subsection{PPO 关键公式}
+请在本节写出 PPO 的优化目标，并解释每一项的含义：
+\[
+    L^{\text{CLIP}}(\theta)=
+    \mathbb{E}_t\left[
+        \min\left(
+            r_t(\theta)\hat{A}_t,
+            \text{clip}(r_t(\theta),1-\epsilon,1+\epsilon)\hat{A}_t
+        \right)
+    \right].
+\]
+
+\begin{enumerate}
+    \item 当 $\hat{A}_t>0$ 时，clip 机制如何限制提升动作概率的幅度？
+    \item 当 $\hat{A}_t<0$ 时，clip 机制如何限制降低动作概率的幅度？
+    \item PPO 与 TRPO 的联系是什么？二者分别如何控制新旧策略之间的差异？
+\end{enumerate}
+
+\subsection{PPO 实验设置}
+请从以下 MuJoCo 环境中至少选择三个进行测试：
+\textbf{Humanoid-v5}, \textbf{Ant-v5}, \textbf{HalfCheetah-v5}, \textbf{Hopper-v5}, \textbf{Walker2d-v5}。
+
+\begin{enumerate}
+    \item 给出每个环境的基础超参数设置
+    \item 每组实验运行 1～3 个随机种子，并报告平均回报曲线
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{|c|c|c|c|c|c|}
+\hline
+环境 & Seed & total\_epoch & interact\_per\_epoch & minibatch\_size & 其他关键超参数 \\
+\hline
+Hopper-v5 & 0/1/2 &  &  &  &  \\
+\hline
+Walker2d-v5 & 0/1/2 &  &  &  &  \\
+\hline
+HalfCheetah-v5 & 0/1/2 &  &  &  &  \\
+\hline
+\end{tabular}
+\caption{PPO 基础实验超参数记录表}
+\end{table}
+
+\subsection{PPO 37 Implementation Details 探索}
+请参考 \textbf{PPO 37 implementation details}，从下述实现细节中至少选择 3 个进行消融实验，例如：\textbf{obs\_norm}、\textbf{return\_scaling}、\textbf{advan\_norm}、\textbf{rescale}、\textbf{lr\_decay}、\textbf{use\_value\_clip}、\textbf{use\_grad\_clip}、\textbf{log\_clip\_stabilize} 等。
+
+建议每次只改变一个实现细节，其余超参数保持不变。请按照如下结构撰写每个细节的实验与分析。
+
+\subsubsection{实现细节一：\_\_\_\_\_\_}
+\begin{enumerate}
+    \item 该实现细节在代码或配置文件中的对应参数是什么？默认值是什么？
+    \item 它从算法角度解决了什么问题？例如数值稳定、梯度尺度、状态分布漂移、动作范围匹配、回报尺度变化等。
+    \item 实验对照组如何设置？请明确写出 baseline 与 ablation 的区别。
+    \item 实验曲线有何差异？请从收敛速度、最终性能、曲线方差、是否出现训练崩溃等角度分析。
+    \item 你认为产生上述现象的原因是什么？请结合 PPO 的更新公式或环境特点进行解释。
+\end{enumerate}
+
+\subsubsection{实现细节二：\_\_\_\_\_\_}
+\begin{enumerate}
+    \item 对照实验设置：
+    \item 实验结果：
+    \item 原因分析：
+\end{enumerate}
+
+\subsubsection{实现细节三：\_\_\_\_\_\_}
+\begin{enumerate}
+    \item 对照实验设置：
+    \item 实验结果：
+    \item 原因分析：
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{|c|c|c|c|c|}
+\hline
+环境 & 实现细节 & 设置 A & 设置 B & 主要观察结论 \\
+\hline
+ & obs\_norm & true & false &  \\
+\hline
+ & return\_scaling & true & false &  \\
+\hline
+ & advan\_norm & true & false &  \\
+\hline
+\end{tabular}
+\caption{PPO implementation details 消融实验记录表}
+\end{table}
+
+\begin{figure}[H]
+	\centering
+	% \includegraphics[scale=0.5]{ppo_ablation_curve.png}
+	\caption{PPO 不同 implementation details 的 reward 曲线对比}
+\end{figure}
+
+\subsection{PPO 实验结果分析}
+\begin{enumerate}
+    \item 在你选择的三个环境中，PPO 的训练难度是否一致？请结合 reward 曲线和环境本身的状态维度、动作维度、终止条件进行分析。
+    \item 哪些 implementation details 对 PPO 的性能影响最大？这些影响是否在所有环境中一致？
+    \item 如果某个实现细节在一个环境中提升明显、在另一个环境中效果不明显，请尝试解释原因。
+    \item PPO 的训练是否出现了高方差、性能回退或训练崩溃？如果有，请结合 ratio、advantage、entropy、value loss 等指标分析可能原因。
+\end{enumerate}
+
+\section{SAC 实验报告}
+
+\subsection{代码补全}
+请\textbf{补全文件 /algorithm/sac.py 中的 TODO 部分}，实现 SAC 的一次参数更新，包括 replay buffer 采样、soft Bellman target、双 Q critic 更新、actor 更新、temperature 更新和 target network 更新。完成后，请结合代码回答下述问题：
+
+\begin{enumerate}
+    \item soft Bellman backup 的目标值如何计算？请写出 target Q 的公式，并解释其中 entropy 项的作用。
+    \item 为什么 SAC 通常使用 double critic？target 中为什么取两个 Q 值的最小值？
+    \item actor 更新时为什么需要重新从当前策略采样动作，而不是直接使用 replay buffer 中保存的旧动作？
+    \item 如果 learn\_temp=true，temperature 的优化目标是什么？
+\end{enumerate}
+
+\subsection{SAC 策略优化目标证明}
+请证明 SAC 中策略 $\pi$ 的优化目标为什么可以写成当前代码中的形式：
+\[
+    J_\pi(\theta)
+    =
+    \mathbb{E}_{s_t\sim \mathcal{D}, \epsilon_t\sim \mathcal{N}}
+    \left[
+        \alpha \log \pi_\theta(f_\theta(\epsilon_t;s_t)|s_t)
+        -
+        Q_\phi(s_t, f_\theta(\epsilon_t;s_t))
+    \right].
+\]
+
+
+\subsection{SAC 实验设置}
+请从以下 MuJoCo 环境中至少选择三个进行测试：
+\textbf{Humanoid-v5}, \textbf{Ant-v5}, \textbf{HalfCheetah-v5}, \textbf{Hopper-v5}, \textbf{Walker2d-v5}。
+
+\begin{enumerate}
+    \item 给出每个环境的基础超参数设置，例如 total\_epoch、buffer\_size、batch\_size、actor\_lr、critic\_lr、init\_temp、learn\_temp、target\_update\_tau等。
+    \item 每组实验建议运行 1～3 个随机种子，并报告平均值和方差。
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{|c|c|c|c|c|c|}
+\hline
+环境 & Seed & init\_temp & learn\_temp & batch\_size & 其他关键超参数 \\
+\hline
+Hopper-v5 & 0/1/2 &  & false & 256 &  \\
+\hline
+Walker2d-v5 & 0/1/2 &  & false & 256 &  \\
+\hline
+HalfCheetah-v5 & 0/1/2 &  & false & 256 &  \\
+\hline
+\end{tabular}
+\caption{SAC 基础实验超参数记录表}
+\end{table}
+
+\subsection{固定 Temperature 的影响}
+本节要求设置 \textbf{learn\_temp=false}，并尝试不同固定温度 $\alpha$ 的取值，例如 $\alpha\in\{0.05,0.1,0.2,0.5,1.0\}$。请分析不同 temperature 对实验性能的影响。
+
+\begin{enumerate}
+    \item 当 $\alpha$ 较小或较大会对探索性能和训练稳定性产生什么影响？
+    \item 不同环境对 temperature 的敏感程度是否一致？请结合环境动作维度、奖励尺度、稀疏程度和局部最优等一些角度进行分析。
+    \item 固定 temperature 与自动调节 temperature 相比，各自有什么优缺点？
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{|c|c|c|c|c|}
+\hline
+环境 & $\alpha$ & 最终平均回报 & 收敛速度 & 主要现象 \\
+\hline
+ & 0.05 &  &  &  \\
+\hline
+ & 0.1 &  &  &  \\
+\hline
+ & 0.2 &  &  &  \\
+\hline
+ & 0.5 &  &  &  \\
+\hline
+ & 1.0 &  &  &  \\
+\hline
+\end{tabular}
+\caption{SAC 固定 temperature 消融实验记录表}
+\end{table}
+
+\begin{figure}[H]
+	\centering
+	% \includegraphics[scale=0.5]{sac_temperature_curve.png}
+	\caption{SAC 不同固定 temperature 下的 reward 曲线对比}
+\end{figure}
+
+\subsection{SAC 实验结果分析}
+\begin{enumerate}
+    \item 训练过程中 critic loss、actor loss、entropy、Q value 是否出现异常变化？这些指标如何帮助判断训练是否稳定？
+\end{enumerate}
+
+\section{PPO 与 SAC 对比分析}
+\begin{enumerate}
+    \item 从数据使用方式看，PPO 与 SAC 分别属于 on-policy 和 off-policy，这会如何影响样本效率和训练稳定性？这两个算法谁的学习速度更快？谁的最终性能更好更稳定？
+    \item 从策略随机性看，PPO 的 entropy bonus 与 SAC 的 maximum entropy objective 有什么异同？
+\end{enumerate}
+
+\section{总结与反思}
+\begin{enumerate}
+    \item 通过实现 PPO，你对 clipped surrogate objective 是否有了新的理解？
+    \item 通过实现 SAC，你对最大熵强化学习是否有了新的认识？
+\end{enumerate}
+\end{document}
