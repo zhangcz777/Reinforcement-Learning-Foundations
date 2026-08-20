@@ -1,13 +1,10 @@
 \documentclass{article}
-\usepackage[utf8]{inputenc}
 \usepackage{xeCJK}% 导入xeCJK宏包，用于支持中文
-\usepackage[UTF8]{CJKutf8}  % 支持 UTF-8 编码
 \usepackage{xcolor} 
-\usepackage{xeCJK}         % 用于中文排版
 \usepackage[normalem]{ulem}
-\usepackage[UTF8]{CJKutf8}
 %\setCJKmainfont{Adobe Heiti Std}
 \setlength{\parindent}{0pt}
+\setlength{\emergencystretch}{3em}
 \usepackage{float}
 \usepackage{lmodern}
 \usepackage{amsmath}%支持矩阵
@@ -17,7 +14,6 @@
 \usepackage{mathrsfs}
 \usepackage{geometry} % 导入geometry宏包以调整页边距
 \usepackage{listings} %导入listings宏包以插入代码
-\usepackage{xcolor}
 \usepackage{tcolorbox}
 \lstset{
     backgroundcolor=\color{white},   % 背景色
@@ -56,18 +52,172 @@
 \section{PPO 实验报告}
 
 \subsection{代码补全}
-请\textbf{补全文件 /algorithm/ppo.py 中的 TODO 部分}，包括 \textbf{\_update\_with\_minibatch} 和 \textbf{\_update\_policy} 两个核心函数。完成后，请结合代码回答下述问题：
+本次 PPO 的主要补全位置在 \texttt{PPO/rlfromscratch/algorithm/ppo.py} 中的 \texttt{\_update\_with\_minibatch} 和 \texttt{\_update\_policy}。前者负责对一个 minibatch 计算 actor、critic 和 entropy 三部分 loss 并执行反向传播；后者负责从 \texttt{ReplayBuffer} 或 \texttt{TrajectoryRollout} 中整理有效样本，计算 return 与 advantage，再按 \texttt{update\_epochs} 和 \texttt{minibatch\_size} 多轮更新。
 
-\begin{enumerate}
-    \item PPO clipped surrogate objective 的具体实现公式是什么？请解释 clip 操作如何限制策略更新幅度，以及它为什么可以缓解策略更新过大的问题。
-    \item entropy loss 在 PPO 中起什么作用？当 entropy\_coef 过大或过小时，可能分别带来什么影响？
-    \item 在 \_update\_policy 中，请解释为什么trajectory中需要使用mask去除padding的无效transition而rollout中不需要。
-    \item advantage normalization 的实现位置在哪里？它会改变策略梯度的方向吗？为什么通常可以提升训练稳定性？
-    \item 请列出你最终实现的 PPO 总 loss，并说明 actor loss、critic loss、entropy loss 在总目标中的符号和权重。
-\end{enumerate}
+\subsubsection{Clipped surrogate objective 的代码实现}
+在 \texttt{\_update\_with\_minibatch} 中，旧策略采样时保存的对数概率来自 buffer 中的 \texttt{old\_log\_probs}，当前策略重新计算
+\texttt{new\_log\_probs = self.agent.log\_prob(states, actions)}。因此重要性采样比率在代码中写成
+\[
+    \texttt{ratio}
+    =
+    \exp(\texttt{new\_log\_prob}-\texttt{old\_log\_prob}),
+    \qquad
+    r_t(\theta)
+    =
+    \frac{\pi_\theta(a_t|s_t)}
+    {\pi_{\theta_{\mathrm{old}}}(a_t|s_t)} .
+\]
+对应代码为
+\[
+    \texttt{log\_ratio = new\_log\_probs - old\_log\_probs},
+    \qquad
+    \texttt{ratios = torch.exp(log\_ratio)} .
+\]
+如果 \texttt{log\_clip\_stabilize=true}，实现会先对 \texttt{log\_ratio} 做上界截断再取指数，这是为了避免极端对数比率导致 \texttt{exp} 溢出，不改变 PPO clipped objective 的数学含义。
+
+未截断的 surrogate 和截断后的 surrogate 分别为
+\[
+    s_t^{\mathrm{unclip}}=r_t(\theta)\hat A_t,
+    \qquad
+    s_t^{\mathrm{clip}}
+    =
+    \mathrm{clip}\left(r_t(\theta),1-\epsilon,1+\epsilon\right)\hat A_t,
+\]
+在代码中对应
+\[
+    \texttt{surrogate = ratios * advantages},
+    \qquad
+    \texttt{clipped\_surrogate = clipped\_ratios * advantages}.
+\]
+PPO 希望最大化
+\[
+    L^{\mathrm{CLIP}}(\theta)
+    =
+    \mathbb E_t
+    \left[
+        \min\left(
+            r_t(\theta)\hat A_t,
+            \mathrm{clip}(r_t(\theta),1-\epsilon,1+\epsilon)\hat A_t
+        \right)
+    \right],
+\]
+但 PyTorch optimizer 默认执行最小化，因此实现写成
+\[
+    \texttt{actor\_loss}
+    =
+    -\mathrm{mean}
+    \left[
+        \min(s_t^{\mathrm{unclip}},s_t^{\mathrm{clip}})
+    \right].
+\]
+这个负号只是把“最大化 clipped surrogate”转成“最小化 loss”，不是改变优化目标。
+
+\texttt{eps\_clip} 控制允许的新旧策略概率比范围。若 \texttt{eps\_clip=0.2}，则当 \texttt{ratios} 超出 $[0.8,1.2]$ 后，目标函数不会继续奖励这种方向上的过大变化。实现还记录了 \texttt{clip\_fraction} 和 \texttt{approx\_kl}，用于观察实际训练中有多少样本触发 clip，以及新旧策略差异是否正在变大。
+
+\subsubsection{Advantage 正负时的 clip 作用}
+当 $\hat A_t>0$ 时，动作 $a_t$ 比当前基线估计更好，策略更新希望提高它的概率，也就是增大 $r_t(\theta)$。如果 $r_t(\theta)>1+\epsilon$，则
+\[
+    \min(r_t\hat A_t,(1+\epsilon)\hat A_t)
+    =
+    (1+\epsilon)\hat A_t,
+\]
+继续增大该动作概率不会继续提高目标值。因此 clip 限制了“好动作概率提升过猛”的情况，避免一次更新把策略推得太远。
+
+当 $\hat A_t<0$ 时，动作 $a_t$ 比基线估计更差，策略更新希望降低它的概率，也就是减小 $r_t(\theta)$。若 $r_t(\theta)<1-\epsilon$，由于 $\hat A_t$ 为负，
+\[
+    \min(r_t\hat A_t,(1-\epsilon)\hat A_t)
+    =
+    (1-\epsilon)\hat A_t,
+\]
+继续降低该动作概率不会继续带来收益。这样 clip 限制了“坏动作概率降低过猛”的情况，防止单个 batch 中的负 advantage 把策略更新推到过激方向。
+
+\subsubsection{Entropy loss 与探索}
+当前实现通过
+\[
+    \texttt{entropy = self.agent.get\_entropy(states).mean()}
+\]
+计算当前策略分布的平均熵。这里的 \texttt{get\_entropy} 来自 \texttt{ProbabilityA2CAgent}，最终调用 actor 的分布熵。熵越大，策略越随机；在 PPO 中加入 entropy bonus 可以鼓励探索，减少策略过早塌缩到确定性动作附近的风险。
+
+总 loss 中 entropy 的符号为负：
+\[
+    \texttt{entropy\_bonus}
+    =
+    \texttt{entropy\_coef}\cdot \texttt{entropy},
+    \qquad
+    \texttt{total\_loss}
+    =
+    \texttt{actor\_loss}
+    +
+    \texttt{value\_coef}\cdot \texttt{critic\_loss}
+    -
+    \texttt{entropy\_bonus}.
+\]
+由于优化器最小化 \texttt{total\_loss}，减去 entropy bonus 等价于鼓励更大的策略熵。若 \texttt{entropy\_coef} 过大，策略会长期保持过强随机性，动作选择难以及时利用已学到的高回报模式，收敛速度和最终性能都可能受损；若 \texttt{entropy\_coef} 过小，探索激励不足，策略可能过早变得确定，尤其在 MuJoCo 这类连续控制环境中更容易陷入局部策略。当前配置文件中 \texttt{use\_entropy\_loss=true}，而 \texttt{entropy\_coef} 的具体数值决定该项在总 loss 中的实际强度。
+
+\subsubsection{Mask 与 padding}
+PPO 代码支持两种 on-policy 数据组织方式。若 \texttt{collect\_traj=true}，\texttt{OnPolicyAlgorithm.interact\_with\_envs} 会转入 \texttt{collect\_trajectories}，按完整 episode 收集轨迹。不同 episode 长度通常不同，而 \texttt{TrajectoryRollout} 必须把它们存进固定形状的数组
+\[
+    (\texttt{trajnum}, \texttt{max\_episode\_length}, \cdots).
+\]
+因此 \texttt{TrajectoryRollout.add\_traj} 会把真实轨迹写到数组尾部的 \texttt{-traj\_length:} 区间，并将对应位置的 \texttt{masks} 置为 1；其余位置保持 0，表示 padding transition。
+
+在 \texttt{\_update\_policy} 的 \texttt{prepare\_batch} 中，trajectory 模式会先把 \texttt{states}、\texttt{actions}、\texttt{old\_log\_probs}、\texttt{returns}、\texttt{advantages} 和 \texttt{old\_values} 拉平成一维 batch，然后执行
+\[
+    \texttt{masks = masks.reshape((-1)) == 1}
+\]
+并用这个布尔 mask 过滤所有张量。这样 padding 出来的无效状态、动作、奖励和优势不会进入 actor/critic 的梯度计算。
+
+若 \texttt{collect\_traj=false}，数据来自普通 \texttt{ReplayBuffer}。此时 \texttt{BaseAlgorithm.interact\_with\_envs} 每个 epoch 固定采集 \texttt{interact\_per\_epoch} 步，每个环境对应同样长度的 rollout；即使中间发生 termination 或 truncation，也会继续从环境 wrapper 取得下一步样本，所以数组本身没有为了对齐 episode 长度而额外填充的 padding。实现只需要用
+\[
+    \texttt{valid\_length = self.buffer.buffer\_size if self.buffer.full else self.buffer.pos}
+\]
+排除尚未写入的 buffer 位置，不需要像 \texttt{TrajectoryRollout} 那样使用 padding mask。
+
+\subsubsection{Advantage normalization}
+Advantage normalization 的实现位置在 \texttt{PPO.\_update\_policy} 内部的 \texttt{prepare\_batch}：
+\[
+    \texttt{advantages}
+    =
+    \frac{\texttt{advantages}-\texttt{advantages.mean()}}
+    {\texttt{advantages.std()}+\texttt{self.\_eps}} .
+\]
+该操作由配置项 \texttt{advan\_norm} 控制。因为标准差为正，这个线性变换不会改变样本之间的相对排序：原来 advantage 更大的样本，归一化后仍然更大。它保留的是“高于 batch 平均”和“低于 batch 平均”的相对正负结构；严格地说，由于实现中包含减均值，个别原始 advantage 接近 0 的样本可能改变以 0 为界的符号。因此更准确的理解是：它不改变样本的相对优劣排序，但会改变梯度尺度和正负基准。
+
+归一化通常能提升稳定性，是因为 PPO 的 actor 梯度中 advantage 直接作为权重。如果不同 epoch 或不同环境下 advantage 尺度差异很大，同样的 \texttt{actor\_lr} 会产生差异很大的策略更新步长。归一化后，优势权重的均值和方差更可控，\texttt{eps\_clip}、\texttt{minibatch\_size} 和学习率之间的配合也更稳定。
+
+\subsubsection{PPO 总 loss}
+当前实现的 critic 部分先计算
+\[
+    \texttt{value\_loss}=(V_\phi(s_t)-R_t)^2.
+\]
+若 \texttt{use\_value\_clip=true}，还会构造
+\[
+    V_\phi^{\mathrm{clip}}(s_t)
+    =
+    V_{\mathrm{old}}(s_t)
+    +
+    \mathrm{clip}
+    \left(
+        V_\phi(s_t)-V_{\mathrm{old}}(s_t),
+        -\texttt{value\_clip},
+        \texttt{value\_clip}
+    \right),
+\]
+并取未截断 value loss 与截断 value loss 的较大值，得到 \texttt{critic\_loss}。因此 PPO 的总 loss 可写成
+\[
+    \mathcal L_{\mathrm{PPO}}
+    =
+    \mathcal L_{\mathrm{actor}}
+    +
+    \texttt{value\_coef}\,\mathcal L_{\mathrm{critic}}
+    -
+    \mathbf 1_{\texttt{use\_entropy\_loss}}
+    \texttt{entropy\_coef}\,\mathcal H(\pi_\theta(\cdot|s)).
+\]
+其中 actor loss 是负的 clipped surrogate mean，critic loss 是 value regression loss，entropy loss 以负号进入总 loss。三个关键超参数的作用分别是：\texttt{eps\_clip} 决定策略概率比的截断范围，直接控制 PPO 单次策略更新的保守程度；\texttt{value\_coef} 控制 critic 回归项在总 loss 中的权重，过大时 actor 更新可能被 value loss 主导；\texttt{entropy\_coef} 控制探索奖励强度，决定随机性保持到什么程度。
 
 \subsection{PPO 关键公式}
-请在本节写出 PPO 的优化目标，并解释每一项的含义：
+PPO 的 clipped surrogate objective 为
 \[
     L^{\text{CLIP}}(\theta)=
     \mathbb{E}_t\left[
@@ -77,110 +227,223 @@
         \right)
     \right].
 \]
+其中 $r_t(\theta)$ 是当前策略相对采样旧策略的概率比，$\hat A_t$ 是由 \texttt{compute\_advantages\_from\_traj} 或 \texttt{compute\_advantages\_from\_rollout} 计算出的优势估计，$\epsilon$ 对应代码中的 \texttt{self.eps\_clip}。本实现没有直接把 KL divergence 放进约束，而是通过 clipped surrogate 的 $\min$ 结构让过大的概率比更新失去继续增益。
 
-\begin{enumerate}
-    \item 当 $\hat{A}_t>0$ 时，clip 机制如何限制提升动作概率的幅度？
-    \item 当 $\hat{A}_t<0$ 时，clip 机制如何限制降低动作概率的幅度？
-    \item PPO 与 TRPO 的联系是什么？二者分别如何控制新旧策略之间的差异？
-\end{enumerate}
+从正负 advantage 的角度看，clip 的作用并不只是机械地截断 \texttt{ratios}。当 $\hat A_t>0$ 时，该样本鼓励提高动作概率，但超过 $1+\epsilon$ 后目标函数取 clipped surrogate，继续提高概率不会进一步增加目标值；当 $\hat A_t<0$ 时，该样本鼓励降低动作概率，但低于 $1-\epsilon$ 后目标函数同样被 clipped surrogate 限制，继续降低概率不会进一步增加目标值。因此 PPO 允许策略朝正确方向移动，但不鼓励在一个 batch 内把好动作或坏动作的概率改得过猛。
+
+PPO 与 TRPO 的联系在于二者都针对同一个问题：策略梯度方法如果一次更新使 $\pi_\theta$ 离采样策略 $\pi_{\theta_{\mathrm{old}}}$ 太远，旧样本上的 advantage 估计会迅速失真，训练容易出现性能回退。TRPO 的做法是显式引入 KL trust region，用 KL 约束限制新旧策略差异；PPO 则用 clipped surrogate 近似实现这种保守更新，不需要共轭梯度和二阶约束优化。换言之，TRPO 是显式 trust region，PPO 是通过概率比截断实现的一阶近似 trust region，二者都强调不要让策略在单次更新中变化过大。
 
 \subsection{PPO 实验设置}
-请从以下 MuJoCo 环境中至少选择三个进行测试：
-\textbf{Humanoid-v5}, \textbf{Ant-v5}, \textbf{HalfCheetah-v5}, \textbf{Hopper-v5}, \textbf{Walker2d-v5}。
-
-\begin{enumerate}
-    \item 给出每个环境的基础超参数设置
-    \item 每组实验运行 1～3 个随机种子，并报告平均回报曲线
-\end{enumerate}
+本项目中的 PPO 基础实验脚本为 \texttt{rlfromscratch/scripts/run\_ppo\_baseline\_mujoco.ps1}，覆盖 \textbf{Hopper-v5}、\textbf{Walker2d-v5} 和 \textbf{HalfCheetah-v5} 三个 MuJoCo 连续控制环境。当前 \texttt{rlfromscratch/tables/ppo\_baseline\_summary.csv} 已经有三个环境的 seed=0 标量记录；seed $1,2$ 尚未完成，因此本实验仅基于 seed=0，方差结论有限。本文采用的是 2026-08-15 14:11 刷新的 \texttt{ppo\_baseline\_summary.csv}、\texttt{ppo\_ablation\_summary.csv} 与对应 reward 曲线快照；正文只引用 summary 中 \texttt{status=ok} 的记录，因此这些数值应理解为当前可用日志快照，而不是多 seed 完整训练后的最终统计。
 
 \begin{table}[H]
 \centering
-\begin{tabular}{|c|c|c|c|c|c|}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{|p{1.9cm}|p{1.4cm}|p{2.8cm}|p{3.1cm}|p{5.7cm}|}
 \hline
-环境 & Seed & total\_epoch & interact\_per\_epoch & minibatch\_size & 其他关键超参数 \\
+环境 & 维度 & 终止与奖励结构 & 运行设置 & 当前快照结果 \\
 \hline
-Hopper-v5 & 0/1/2 &  &  &  &  \\
+Hopper-v5 & obs 11, act 3 & 高度低于 $0.7$ 或身体角度越过 $[-0.2,0.2]$ 会触发 unhealthy 终止；奖励主要为前进速度 $+$ healthy reward $-$ $0.001$ 控制代价。 & seed=0, total\_epoch=1500, interact\_per\_epoch=256, update\_epochs=5, minibatch\_size=256, obs\_norm=true, return\_scaling=true, advan\_norm=true, lr\_decay=true。 & reward 点数 287，最终约 $805.86$，最大约 $1969.59$，最小约 $6.66$；critic loss 最终约 $0.034$，最大约 $22.76$。 \\
 \hline
-Walker2d-v5 & 0/1/2 &  &  &  &  \\
+Walker2d-v5 & obs 17, act 6 & 高度需在 $[0.8,2.0]$，身体角度需在 $[-1,1]$，否则 unhealthy 终止；奖励结构同样包含前进速度、healthy reward 和 $0.001$ 控制代价。 & seed=0, total\_epoch=1500, interact\_per\_epoch=256, update\_epochs=5, minibatch\_size=256, obs\_norm=true, return\_scaling=true, advan\_norm=true, lr\_decay=true。 & reward 点数 259，最终约 $993.90$，最大约 $1476.12$，最小约 $-28.74$；critic loss 最终约 $0.018$，最大约 $13.71$。 \\
 \hline
-HalfCheetah-v5 & 0/1/2 &  &  &  &  \\
+HalfCheetah-v5 & obs 17, act 6 & 无 unhealthy 终止，主要受 1000 step 时间限制；奖励主要为前进速度 $-$ $0.1$ 控制代价，没有 Hopper/Walker2d 的 healthy reward。 & seed=0, total\_epoch=3000, interact\_per\_epoch=128, update\_epochs=5, minibatch\_size=256, obs\_norm=true, return\_scaling=false, advan\_norm=true, rescale=true, initialize=true。 & reward 点数 107，最终约 $1391.88$，最大约 $1391.88$，最小约 $-389.10$；critic loss 最终约 $41.24$，最大约 $268.45$。 \\
 \hline
 \end{tabular}
-\caption{PPO 基础实验超参数记录表}
+}
+\caption{PPO 基础实验超参数与当前快照记录表}
 \end{table}
 
 \subsection{PPO 37 Implementation Details 探索}
-请参考 \textbf{PPO 37 implementation details}，从下述实现细节中至少选择 3 个进行消融实验，例如：\textbf{obs\_norm}、\textbf{return\_scaling}、\textbf{advan\_norm}、\textbf{rescale}、\textbf{lr\_decay}、\textbf{use\_value\_clip}、\textbf{use\_grad\_clip}、\textbf{log\_clip\_stabilize} 等。
+消融实验使用 \texttt{rlfromscratch/scripts/run\_ppo\_impl\_details\_ablation.ps1} 的实验矩阵，选择了三个实现细节：\texttt{obs\_norm}、\texttt{return\_scaling} 和 \texttt{advan\_norm}。当前可用记录来自短跑参数，而不是脚本默认长跑：实验固定在 Hopper-v5、seed=0、total\_epoch=10、interact\_per\_epoch=32，并复用三项全开的 \texttt{all\_true} 作为 A 组；B 组每次只关闭一个变量。由于每条消融曲线只有两个测试 reward 点，且训练指标只有一个记录点，下面只作为早期趋势观察，不能当作多 seed 或长训练结论。
 
-建议每次只改变一个实现细节，其余超参数保持不变。请按照如下结构撰写每个细节的实验与分析。
+\subsubsection{实现细节一：obs\_norm}
+\texttt{obs\_norm} 位于环境配置 \texttt{env.obs\_norm}，用于对观测做在线归一化。Hopper-v5 的观测包含位置、速度、角速度等不同量纲的状态，未归一化时网络前几层更容易被大尺度维度主导，从而影响 critic 拟合和 advantage 加权的 actor 更新。
 
-\subsubsection{实现细节一：\_\_\_\_\_\_}
-\begin{enumerate}
-    \item 该实现细节在代码或配置文件中的对应参数是什么？默认值是什么？
-    \item 它从算法角度解决了什么问题？例如数值稳定、梯度尺度、状态分布漂移、动作范围匹配、回报尺度变化等。
-    \item 实验对照组如何设置？请明确写出 baseline 与 ablation 的区别。
-    \item 实验曲线有何差异？请从收敛速度、最终性能、曲线方差、是否出现训练崩溃等角度分析。
-    \item 你认为产生上述现象的原因是什么？请结合 PPO 的更新公式或环境特点进行解释。
-\end{enumerate}
+当前 A 组 \texttt{obs\_norm=true} 的最终 reward 约为 $40.72$，B 组 \texttt{obs\_norm=false} 约为 $13.33$。同时，B 组 critic loss 约 $27.70$，高于 A 组的约 $16.11$；\texttt{clip\_fraction} 约 $0.025$，高于 A 组的约 $0.0125$；\texttt{approx\_kl} 约 $0.00260$，也高于 A 组的约 $0.00188$。因此在这条很短的 Hopper 消融中，关闭状态归一化对应更差的早期 reward、更高的 value loss 和更明显的策略偏移，说明 \texttt{obs\_norm} 对早期稳定性有可见帮助。
 
-\subsubsection{实现细节二：\_\_\_\_\_\_}
-\begin{enumerate}
-    \item 对照实验设置：
-    \item 实验结果：
-    \item 原因分析：
-\end{enumerate}
+\subsubsection{实现细节二：return\_scaling}
+\texttt{return\_scaling} 位于 \texttt{algorithm.return\_scaling}，影响 return/advantage 的数值尺度。PPO 的 actor loss 中 advantage 直接乘在概率比 $r_t(\theta)$ 上，critic loss 又是 value prediction 与 return 的平方误差，因此 reward scale 会同时影响 actor 梯度和 critic 回归目标。
 
-\subsubsection{实现细节三：\_\_\_\_\_\_}
-\begin{enumerate}
-    \item 对照实验设置：
-    \item 实验结果：
-    \item 原因分析：
-\end{enumerate}
+当前 A 组 \texttt{return\_scaling=true} 的最终 reward 约为 $40.72$，B 组 \texttt{return\_scaling=false} 约为 $33.08$。但是两组导出的 critic loss、\texttt{ratio\_mean}、\texttt{clip\_fraction} 和 \texttt{approx\_kl} 在当前唯一训练记录点几乎完全相同，critic loss 都约为 $16.11$，\texttt{approx\_kl} 都约为 $0.00188$。因此这次短消融不能证明 return scaling 已经明显改善 critic loss；它只显示关闭该项后的 reward 低于 all-true，但证据强度有限。
+
+\subsubsection{实现细节三：advan\_norm}
+\texttt{advan\_norm} 位于 \texttt{algorithm.advan\_norm}，在 \texttt{PPO.\_update\_policy} 的 \texttt{prepare\_batch} 中把 advantage 减均值、除标准差。它不改变样本间的 advantage 排序，但会改变 actor loss 的尺度和以 batch 均值为基准的正负分界。
+
+当前 A 组 \texttt{advan\_norm=true} 的 actor loss 约为 $-0.017$，B 组 \texttt{advan\_norm=false} 的 actor loss 约为 $-3.10$，量级明显放大；B 组最终 reward 约 $14.65$，也明显低于 A 组的约 $40.72$。同时 B 组 \texttt{ratio\_mean}=1.0175，比 A 组的 $0.9971$ 离 1 更远，说明关闭 advantage normalization 后策略概率比的尺度更难与固定学习率匹配。需要说明的是，当前消融 summary 表没有把 \texttt{advantage\_std} 或 \texttt{grad\_norm} 展开为可直接横比的数值列，因此这里只从 actor loss 和 ratio 间接判断尺度波动，不能直接报告 advantage 方差下降了多少。
 
 \begin{table}[H]
 \centering
-\begin{tabular}{|c|c|c|c|c|}
+\scriptsize
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{|p{1.9cm}|p{2.6cm}|p{2.5cm}|p{2.7cm}|p{5.6cm}|}
 \hline
 环境 & 实现细节 & 设置 A & 设置 B & 主要观察结论 \\
 \hline
- & obs\_norm & true & false &  \\
+Hopper-v5 & obs\_norm & all\_true: obs\_norm=true & obs\_norm=false & B 组 reward $13.33<40.72$，critic loss $27.70>16.11$，clip fraction 与 KL 也更高；当前短跑支持观测归一化改善早期稳定性。 \\
 \hline
- & return\_scaling & true & false &  \\
+Hopper-v5 & return\_scaling & all\_true: return\_scaling=true & return\_scaling=false & B 组 reward $33.08<40.72$，但 critic loss、ratio、KL 在当前训练记录点与 A 组几乎一致；影响不明显，不能夸大。 \\
 \hline
- & advan\_norm & true & false &  \\
+Hopper-v5 & advan\_norm & all\_true: advan\_norm=true & advan\_norm=false & B 组 actor loss 从约 $-0.017$ 放大到约 $-3.10$，ratio\_mean 从 $0.9971$ 变为 $1.0175$，说明关闭该项会明显改变策略梯度尺度。 \\
 \hline
 \end{tabular}
+}
 \caption{PPO implementation details 消融实验记录表}
 \end{table}
 
 \begin{figure}[H]
 	\centering
-	% \includegraphics[scale=0.5]{ppo_ablation_curve.png}
+	\includegraphics[width=0.85\linewidth]{rlfromscratch/figures/ppo_ablation_rewards.png}
 	\caption{PPO 不同 implementation details 的 reward 曲线对比}
 \end{figure}
 
 \subsection{PPO 实验结果分析}
-\begin{enumerate}
-    \item 在你选择的三个环境中，PPO 的训练难度是否一致？请结合 reward 曲线和环境本身的状态维度、动作维度、终止条件进行分析。
-    \item 哪些 implementation details 对 PPO 的性能影响最大？这些影响是否在所有环境中一致？
-    \item 如果某个实现细节在一个环境中提升明显、在另一个环境中效果不明显，请尝试解释原因。
-    \item PPO 的训练是否出现了高方差、性能回退或训练崩溃？如果有，请结合 ratio、advantage、entropy、value loss 等指标分析可能原因。
-\end{enumerate}
+图 \texttt{ppo\_baseline\_rewards.png} 中的三条 baseline 曲线说明三个环境的训练难度并不一致。Hopper-v5 的状态维度和动作维度最低，当前 reward 从约 $6.66$ 上升到最终约 $805.86$，中途最高达到约 $1969.59$；critic loss 从较高值降到约 $0.034$，\texttt{ratio\_mean} 最终约 $1.0001$，\texttt{clip\_fraction} 最终为 $0$，\texttt{approx\_kl} 最终约 $3.30\times10^{-6}$。这说明当前快照下 Hopper-v5 已经学到有效跳跃策略，但后段从峰值回落，不能简单写成完全稳定收敛。
+
+Walker2d-v5 的观测和动作维度都高于 Hopper-v5，并且有高度与身体角度的 unhealthy 终止条件，步态控制更复杂。当前 reward 从约 $-28.74$ 上升到最终约 $993.90$，最大值约 $1476.12$；critic loss 最终约 $0.018$，\texttt{clip\_fraction} 最终为 $0$，\texttt{approx\_kl} 最终约 $3.54\times10^{-5}$。因此 Walker2d-v5 当前也已经学到有效策略，但同样存在最终点低于峰值的回落。它的动作维度更高、终止条件更严格，理论难度高于 Hopper-v5；从当前单 seed 曲线看，reward 仍有一定波动，不能只用最终值判断稳定性。
+
+HalfCheetah-v5 的状态和动作维度与 Walker2d-v5 相同，但奖励结构不同：它没有 unhealthy 终止和 healthy reward，主要看前进速度扣除更大的控制代价。当前曲线从最低约 $-389.10$ 提升到最终约 $1391.88$，最终点也是当前最大值，说明策略在后段已经取得正向进展；但 critic loss 最大约 $268.45$，最终仍约 $41.24$，明显高于 Hopper 和 Walker2d。与此同时，\texttt{ratio\_mean} 最终约 $0.9996$，\texttt{clip\_fraction} 最大仅约 $0.00313$，\texttt{approx\_kl} 最大约 $7.62\times10^{-4}$，entropy 最终约 $8.19$。这说明 HalfCheetah-v5 的主要风险不是策略比率突然失控，而是 reward/return scale 与价值函数拟合仍然不够平稳；虽然最终 reward 较好，value 目标的波动仍需要更长训练和多 seed 才能确认。
+
+从高方差和性能回退角度看，当前三条 baseline 都没有出现 \texttt{ratio\_mean} 远离 1、\texttt{clip\_fraction} 大面积升高或 \texttt{approx\_kl} 爆炸的典型 PPO 更新崩溃。Hopper 和 Walker2d 的 reward 已经明显上升，但最终点都低于曲线峰值，说明单条曲线内仍有性能回退或测试波动；HalfCheetah-v5 的最终 reward 最高点出现在末尾，但 critic loss 仍明显偏高。因而当前日志更支持“PPO 更新幅度总体受控，但不同环境的 reward 曲线和价值拟合稳定性差异明显”，而不是支持“所有环境都稳定收敛”。由于本实验仅基于 seed=0，无法报告跨 seed 均值和方差；这里的“稳定”和“方差”只指单条曲线内的现象。
+
+\begin{figure}[H]
+	\centering
+	\includegraphics[width=0.85\linewidth]{rlfromscratch/figures/ppo_baseline_rewards.png}
+	\caption{PPO baseline reward 曲线}
+\end{figure}
 
 \section{SAC 实验报告}
 
 \subsection{代码补全}
-请\textbf{补全文件 /algorithm/sac.py 中的 TODO 部分}，实现 SAC 的一次参数更新，包括 replay buffer 采样、soft Bellman target、双 Q critic 更新、actor 更新、temperature 更新和 target network 更新。完成后，请结合代码回答下述问题：
+SAC 的补全位置集中在 \texttt{rlfromscratch/algorithm/sac.py} 的 \texttt{\_update\_policy}。这段代码完成一次 off-policy 更新：先从 replay buffer 采样 batch，再构造 soft Bellman target 更新 critic，随后冻结 critic 参数并用当前 actor 重新采样动作更新策略，最后在需要时更新 temperature 和 target critic。
 
-\begin{enumerate}
-    \item soft Bellman backup 的目标值如何计算？请写出 target Q 的公式，并解释其中 entropy 项的作用。
-    \item 为什么 SAC 通常使用 double critic？target 中为什么取两个 Q 值的最小值？
-    \item actor 更新时为什么需要重新从当前策略采样动作，而不是直接使用 replay buffer 中保存的旧动作？
-    \item 如果 learn\_temp=true，temperature 的优化目标是什么？
-\end{enumerate}
+采样部分为
+\[
+    \texttt{batch = self.buffer.sample(self.batch\_size)} ,
+\]
+随后将 \texttt{states}、\texttt{actions}、\texttt{rewards}、\texttt{dones}、\texttt{next\_states} 和 \texttt{nstep\_gamma} 转为张量。温度参数在代码中用 \texttt{self.log\_temp} 表示，实际 $\alpha=\exp(\texttt{log\_temp})$；critic 和 actor 更新都使用 \texttt{alpha\_detached}，避免 critic/actor loss 直接反向传播到 temperature。
+
+soft Bellman backup 在代码中写作
+\[
+    y
+    =
+    r
+    +
+    \gamma_n(1-d)
+    \left(
+        \min_{i=1,2} Q_{\bar\phi_i}(s',a')
+        -
+        \alpha \log \pi_\theta(a'|s')
+    \right),
+    \qquad
+    a'\sim\pi_\theta(\cdot|s').
+\]
+对应实现为
+\[
+    \texttt{target\_q = rewards + nstep\_gamma * (1 - dones) * (next\_q - alpha\_detached * next\_log\_probs)} .
+\]
+其中 \texttt{next\_actions, next\_log\_probs = self.agent.resample\_action(next\_states)} 使用当前策略在下一状态重新采样动作；若 \texttt{use\_target=true}，\texttt{next\_q} 来自 target critic，否则来自当前 critic。由于 $\log\pi_\theta(a'|s')$ 通常为负，$-\alpha\log\pi$ 是熵奖励项：它把“下一状态下保持足够随机性”的价值计入 target，使 critic 学到的是 soft Q，而不是普通的只追求环境回报的 Q。
+
+double critic 的实现为
+\[
+    Q_{\min}(s,a)=\min(Q_{\phi_1}(s,a),Q_{\phi_2}(s,a)).
+\]
+target 中取最小值是为了缓解函数逼近和 bootstrap 带来的 Q 过估计：如果两个 critic 的误差不完全相关，取较小者会给 target 一个保守估计，降低 actor 利用偶然高估动作的风险。critic loss 对两个 Q 网络分别做均方误差：
+\[
+    \mathcal L_Q(\phi_1,\phi_2)
+    =
+    \mathbb E_{\mathcal D}
+    \left[
+        (Q_{\phi_1}(s,a)-y)^2
+        +
+        (Q_{\phi_2}(s,a)-y)^2
+    \right].
+\]
+代码中还记录 \texttt{td\_error}，用于观察 target 和当前 Q 的平均绝对差。
+
+actor 更新阶段先临时关闭 critic 的梯度：
+\[
+    \texttt{for param in self.agent.critic.parameters(): param.requires\_grad = False}.
+\]
+然后在 replay buffer 给出的状态 $s$ 上，用当前 actor 重新采样
+\[
+    a_\theta=f_\theta(\epsilon;s),\qquad \epsilon\sim\mathcal N(0,I),
+\]
+并计算
+\[
+    \mathcal L_\pi(\theta)
+    =
+    \mathbb E_{s\sim\mathcal D,\epsilon}
+    \left[
+        \alpha \log\pi_\theta(f_\theta(\epsilon;s)|s)
+        -
+        \min_i Q_{\phi_i}(s,f_\theta(\epsilon;s))
+    \right].
+\]
+使用重新采样的动作，而不是 buffer 中旧动作，是因为 SAC 的 actor 要优化当前策略本身。如果直接使用旧动作，loss 主要评价行为策略过去做过的动作，无法通过重参数化路径把 $Q(s,a_\theta)$ 对动作的梯度传回 actor，也不能正确反映当前策略的动作分布。
+
+当 \texttt{learn\_temp=true} 时，代码使用
+\[
+    \texttt{entropy\_error}
+    =
+    (\log\pi_\theta(a_\theta|s)+\texttt{target\_entropy})_{\mathrm{stopgrad}}
+\]
+并最小化
+\[
+    \mathcal L_\alpha
+    =
+    -
+    \mathbb E
+    \left[
+        \alpha
+        \left(
+            \log\pi_\theta(a_\theta|s)+\mathcal H_{\mathrm{target}}
+        \right)
+    \right],
+\]
+或在 \texttt{update\_log\_temp=true} 时使用等价的 log-temperature 参数化
+\[
+    \mathcal L_{\log\alpha}
+    =
+    -
+    \mathbb E
+    \left[
+        \log\alpha
+        \left(
+            \log\pi_\theta(a_\theta|s)+\mathcal H_{\mathrm{target}}
+        \right)
+    \right].
+\]
+这里的误差项被 detach，temperature 只响应当前策略熵相对目标熵的偏差，不反向改变 actor。若 \texttt{use\_target=true} 且 \texttt{gradient\_step \% target\_update\_interval == 0}，最后执行 \texttt{self.agent.update\_target()}；当前配置为 soft update：
+\[
+    \bar\phi \leftarrow \tau\phi+(1-\tau)\bar\phi,
+    \qquad \tau=\texttt{target\_update\_tau}.
+\]
 
 \subsection{SAC 策略优化目标证明}
-请证明 SAC 中策略 $\pi$ 的优化目标为什么可以写成当前代码中的形式：
+最大熵强化学习把普通折扣回报扩展为
+\[
+    \mathbb E
+    \left[
+        \sum_t \gamma^t
+        \left(
+            r(s_t,a_t)
+            +
+            \alpha \mathcal H(\pi(\cdot|s_t))
+        \right)
+    \right].
+\]
+在固定 critic $Q_\phi$ 时，对单个状态 $s$ 的策略改进等价于最大化
+\[
+    \mathbb E_{a\sim\pi_\theta(\cdot|s)}
+    \left[
+        Q_\phi(s,a)
+        -
+        \alpha \log\pi_\theta(a|s)
+    \right].
+\]
+把最大化改写为最小化，并用 reparameterization trick 表示 $a=f_\theta(\epsilon;s)$，$\epsilon\sim\mathcal N(0,I)$，得到当前代码中的 actor loss：
 \[
     J_\pi(\theta)
     =
@@ -191,57 +454,52 @@ HalfCheetah-v5 & 0/1/2 &  &  &  &  \\
         Q_\phi(s_t, f_\theta(\epsilon_t;s_t))
     \right].
 \]
+在 double critic 情况下，代码中的 $Q_\phi$ 实际取 $\min(Q_{\phi_1},Q_{\phi_2})$。由于 \texttt{TanhGaussianActor.get\_action} 使用 \texttt{rsample()}，动作关于 actor 参数可微，因此 actor loss 可以通过 $Q_\phi(s,a_\theta)$ 对动作的梯度更新策略均值和标准差。
 
 
 \subsection{SAC 实验设置}
-请从以下 MuJoCo 环境中至少选择三个进行测试：
-\textbf{Humanoid-v5}, \textbf{Ant-v5}, \textbf{HalfCheetah-v5}, \textbf{Hopper-v5}, \textbf{Walker2d-v5}。
-
-\begin{enumerate}
-    \item 给出每个环境的基础超参数设置，例如 total\_epoch、buffer\_size、batch\_size、actor\_lr、critic\_lr、init\_temp、learn\_temp、target\_update\_tau等。
-    \item 每组实验建议运行 1～3 个随机种子，并报告平均值和方差。
-\end{enumerate}
+SAC 基础实验脚本为 \texttt{rlfromscratch/scripts/run\_sac\_baseline\_mujoco.ps1}，计划覆盖 Hopper-v5、Walker2d-v5 和 HalfCheetah-v5，默认 seed 为 $0,1,2$。脚本的核心超参数为 buffer\_size=$10^6$、batch\_size=256、actor\_lr=critic\_lr=$3\times10^{-4}$、learn\_temp=false、target\_update\_tau=0.005、interact\_per\_epoch=1，默认长跑 \texttt{total\_epoch}=1500000。当前可读取的正式 \texttt{SAC-baseline-*} 计划 run 在 \texttt{missing\_runs.csv} 中显示没有可用 config/event 数据；因此正文采用 \texttt{outputs/Hopper-v5-SAC/2026-08-13\_16-44-26} 的 batch\_size=256 短跑记录作为代码路径验证与早期趋势分析。可用 reward scalar 和训练诊断指标仍只覆盖 Hopper-v5 seed=0，因此本节只能给出单 seed、单环境的短跑分析；Walker2d-v5 和 HalfCheetah-v5 在当前输出目录中没有可用 config/event 数据。
 
 \begin{table}[H]
 \centering
-\begin{tabular}{|c|c|c|c|c|c|}
+\small
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{|p{1.7cm}|p{1.2cm}|p{1.4cm}|p{1.6cm}|p{1.6cm}|p{5.3cm}|}
 \hline
-环境 & Seed & init\_temp & learn\_temp & batch\_size & 其他关键超参数 \\
+环境 & Seed & init\_temp & learn\_temp & batch\_size & 其他关键超参数与当前数据状态 \\
 \hline
-Hopper-v5 & 0/1/2 &  & false & 256 &  \\
+Hopper-v5 & 当前仅 0 & 0.2 & false & 256 & 可用主记录为 \texttt{Hopper-v5-SAC/2026-08-13\_16-44-26}：total\_epoch=1000, interact\_per\_epoch=1, test\_interval=500, train\_log\_interval=100, target\_update\_interval=1, target\_update\_tau=0.005, double\_critic=true。 \\
 \hline
-Walker2d-v5 & 0/1/2 &  & false & 256 &  \\
+Walker2d-v5 & 计划 0/1/2 & 0.2 & false & 256 & 计划配置与 Hopper-v5 相同；当前没有可用输出目录和 reward scalar。 \\
 \hline
-HalfCheetah-v5 & 0/1/2 &  & false & 256 &  \\
+HalfCheetah-v5 & 计划 0/1/2 & 0.2 & false & 256 & 计划配置与 Hopper-v5 相同；当前没有可用输出目录和 reward scalar。 \\
 \hline
 \end{tabular}
 \caption{SAC 基础实验超参数记录表}
 \end{table}
 
 \subsection{固定 Temperature 的影响}
-本节要求设置 \textbf{learn\_temp=false}，并尝试不同固定温度 $\alpha$ 的取值，例如 $\alpha\in\{0.05,0.1,0.2,0.5,1.0\}$。请分析不同 temperature 对实验性能的影响。
+\texttt{rlfromscratch/scripts/run\_sac\_fixed\_temp\_ablation.ps1} 计划在 $\alpha\in\{0.05,0.1,0.2,0.5,1.0\}$ 上做固定 temperature 消融，并保持 \texttt{learn\_temp=false}。当前 \texttt{tables/sac\_temperature\_summary.csv} 中 Hopper-v5 seed=0 的五个 $\alpha$ 都有一条 \texttt{ok} 记录，但每条只有一个 \texttt{test/episode\_rewards\_mean} 点，且该点都在 step 0，最终值均为 $28.5468$ 左右；actor loss、critic loss、entropy、$\alpha$、Q value、target Q 和 TD error 均没有 scalar 点。直接原因是这些可用 run 的 \texttt{total\_epoch}=1000，而 \texttt{train\_log\_interval} 和 \texttt{test\_interval} 都是 10000，只留下初始测试和少量运行管理指标。因此 \texttt{figures/sac\_temperature\_rewards.png} 只能证明五组实验写入了初始测试结果，不能支持收敛速度、最终性能或稳定性排序。
 
-\begin{enumerate}
-    \item 当 $\alpha$ 较小或较大会对探索性能和训练稳定性产生什么影响？
-    \item 不同环境对 temperature 的敏感程度是否一致？请结合环境动作维度、奖励尺度、稀疏程度和局部最优等一些角度进行分析。
-    \item 固定 temperature 与自动调节 temperature 相比，各自有什么优缺点？
-\end{enumerate}
+当 $\alpha$ 较小时，actor loss 中 $\alpha\log\pi$ 的权重较小，策略更偏向利用当前 critic 认为高价值的动作，可能在简单环境中较快提高短期回报，但探索不足时容易陷入局部策略。当 $\alpha$ 较大时，熵项权重增加，策略会更长时间保持随机性；这能改善探索，但也会降低利用强度，使动作噪声过大，critic target 的方差也可能升高。固定 temperature 的优点是实现简单、便于消融；缺点是不同环境、不同训练阶段需要的探索强度不同。自动调节 temperature 则把 $\alpha$ 调到目标熵附近，通常更省调参，但会额外引入 temperature loss 的稳定性问题。
 
 \begin{table}[H]
 \centering
-\begin{tabular}{|c|c|c|c|c|}
+\small
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{|p{1.8cm}|p{1.1cm}|p{2.4cm}|p{2.0cm}|p{5.5cm}|}
 \hline
 环境 & $\alpha$ & 最终平均回报 & 收敛速度 & 主要现象 \\
 \hline
- & 0.05 &  &  &  \\
+Hopper-v5 & 0.05 & $28.5468$，仅 step 0 & 无法判断 & 只有初始测试点；不能验证小 $\alpha$ 是否更快利用，也没有训练诊断指标。 \\
 \hline
- & 0.1 &  &  &  \\
+Hopper-v5 & 0.1 & $28.5468$，仅 step 0 & 无法判断 & 与其他 $\alpha$ 初始回报相同；不能判断探索和利用差异。 \\
 \hline
- & 0.2 &  &  &  \\
+Hopper-v5 & 0.2 & $28.5468$，仅 step 0 & 无法判断 & temperature 消融本身没有训练曲线；另一个 baseline 短跑使用该值，最终约 $51.11$，但不能和本表直接横比。 \\
 \hline
- & 0.5 &  &  &  \\
+Hopper-v5 & 0.5 & $28.5468$，仅 step 0 & 无法判断 & 只有初始测试点；不能验证较大 $\alpha$ 是否带来短期 reward 下降。 \\
 \hline
- & 1.0 &  &  &  \\
+Hopper-v5 & 1.0 & $28.5468$，仅 step 0 & 无法判断 & 只有初始测试点；不能验证过强 entropy pressure 是否压低控制精度。 \\
 \hline
 \end{tabular}
 \caption{SAC 固定 temperature 消融实验记录表}
@@ -249,24 +507,61 @@ HalfCheetah-v5 & 0/1/2 &  & false & 256 &  \\
 
 \begin{figure}[H]
 	\centering
-	% \includegraphics[scale=0.5]{sac_temperature_curve.png}
+	\includegraphics[width=0.85\linewidth]{rlfromscratch/figures/sac_temperature_rewards.png}
 	\caption{SAC 不同固定 temperature 下的 reward 曲线对比}
 \end{figure}
 
 \subsection{SAC 实验结果分析}
-\begin{enumerate}
-    \item 训练过程中 critic loss、actor loss、entropy、Q value 是否出现异常变化？这些指标如何帮助判断训练是否稳定？
-\end{enumerate}
+当前最接近标准设置的 SAC 可用记录为 Hopper-v5 seed=0、total\_epoch=1000、batch\_size=256、$\alpha=0.2$、learn\_temp=false 的短跑，对应 \texttt{tables/sac\_baseline\_summary.csv} 和 \texttt{figures/sac\_baseline\_rewards.png}。它只有两个测试 reward 点：从约 $27.99$ 增至约 $51.11$。这说明短跑阶段回报有上升迹象，但点数过少，不能判断是否已经进入稳定提升区间，更不能代表 Hopper-v5 的最终性能。
+
+从训练过程指标看，critic loss 在该主记录中共有 $9$ 个点，范围约为 $0.217$ 到 $1.593$，最终约 $1.518$。它没有出现数量级爆炸，但后期明显高于最小值，说明 critic 仍处在调整阶段，不能简单称为已收敛稳定。actor loss 从较小负值发展到最终约 $-8.633$，符号和 SAC 目标 $\alpha\log\pi-Q$ 一致：随着 Q mean 从约 $2.133$ 增至约 $8.251$，actor loss 变得更负是合理现象；当前没有 NaN 或突刺证据，但负值幅度持续变大，仍需更长曲线确认是否会过度依赖 critic 估计。entropy 从约 $1.764$ 降到 $1.223$，没有塌缩到 $0$，也没有保持异常高随机性，表现为训练早期逐渐从探索转向利用。Q mean 和 target Q mean 最终分别约为 $8.251$ 与 $8.250$，二者贴合，没有显示 target 脱节或 Q value 发散。TD error 范围约为 $0.162$ 到 $0.357$，最终约 $0.341$，没有持续过大的证据，但相对最小值有所升高，同样需要更长训练验证。
+
+固定 temperature 消融目前只能做数据完整性判断，不能做真实性能排序。五个 $\alpha=0.05,0.1,0.2,0.5,1.0$ 的 Hopper-v5 seed=0 记录均只有 step 0 的平均回报，数值相同；因此当前环境上“哪个 $\alpha$ 最好”的经验结论是无法判断，而不是五者真的等价。算法上，小 $\alpha$ 会减弱熵项，更偏向利用已有 Q 估计，风险是探索不足；大 $\alpha$ 会增强探索，风险是早期动作噪声过大、短期 reward 被压低，并可能增加 critic target 方差。要验证这些影响，至少需要每个 $\alpha$ 记录多次 reward 测试，并同步记录 critic loss、actor loss、entropy、Q value 和 TD error。
+
+不同环境敏感度目前也不能做经验比较，因为 Walker2d-v5 和 HalfCheetah-v5 没有可用 SAC baseline 或 temperature reward scalar。一般而言，动作维度更高、reward scale 更大或局部最优更多的环境，对固定 $\alpha$ 更敏感：熵项会按动作分布累积影响策略随机性，reward 尺度又会改变 $Q$ 项相对 $\alpha\log\pi$ 的权重。如果环境本身容易早期摔倒或进入低回报局部策略，小 $\alpha$ 可能过早利用错误 Q 估计；如果控制精度要求高，大 $\alpha$ 可能让策略长时间难以稳定输出动作。当前数据只覆盖 Hopper-v5，所以上述只能作为解释框架，不能写成实验发现。
+
+早期 debug 运行中也出现过最终回报约 $232.82$ 的记录，但该运行 batch\_size=8、test\_episodes=1、total\_epoch=30，与后续 batch\_size=256 的设置不可直接比较。因此报告采用 batch\_size=256 的短跑作为主要依据。当前所有可量化 SAC 结论都来自单 seed，统计上不能给出均值、方差或显著性判断。
+
+\begin{figure}[H]
+	\centering
+	\includegraphics[width=0.85\linewidth]{rlfromscratch/figures/sac_baseline_rewards.png}
+	\caption{SAC baseline reward 曲线}
+\end{figure}
+
+\section{实验数据限制说明}
+截至本次整合，报告中的实验数值均来自 \texttt{rlfromscratch/tables} 下 summary 文件中可读取的 \texttt{status=ok} 记录，以及对应的四张 reward 曲线。主要缺口如下。
+\begin{itemize}
+    \item PPO baseline 覆盖 Hopper-v5、Walker2d-v5、HalfCheetah-v5 三个环境，但每个环境当前只有 seed=0；seed $1,2$ 没有进入当前 summary 的可用记录，所以不能报告跨 seed 均值和方差。
+    \item PPO implementation details 消融覆盖 \texttt{obs\_norm}、\texttt{return\_scaling}、\texttt{advan\_norm} 三项，但只在 Hopper-v5、seed=0、total\_epoch=10 的短跑上完成；它适合说明早期训练现象，不足以支持长训练稳定性结论。
+    \item SAC baseline 的正式 \texttt{SAC-baseline-*} 计划 run 在当前输出目录中没有可用 config/event 数据；可量化分析改用 \texttt{Hopper-v5-SAC/2026-08-13\_16-44-26} 这条短跑记录，因此 SAC 的 Walker2d-v5 和 HalfCheetah-v5 结果缺失。
+    \item SAC fixed temperature 有 $\alpha=0.05,0.1,0.2,0.5,1.0$ 五个设置，但当前可用记录只有 step 0 reward，缺少训练后的 actor loss、critic loss、entropy、Q value 和 TD error 曲线；原因是该组可用 run 的日志间隔大于实际 \texttt{total\_epoch}。
+\end{itemize}
 
 \section{PPO 与 SAC 对比分析}
-\begin{enumerate}
-    \item 从数据使用方式看，PPO 与 SAC 分别属于 on-policy 和 off-policy，这会如何影响样本效率和训练稳定性？这两个算法谁的学习速度更快？谁的最终性能更好更稳定？
-    \item 从策略随机性看，PPO 的 entropy bonus 与 SAC 的 maximum entropy objective 有什么异同？
-\end{enumerate}
+PPO 和 SAC 的第一层差别是样本使用方式。PPO 是 on-policy 方法，\texttt{\_update\_policy} 中使用的是当前或近似当前策略采集到的 rollout/trajectory 数据，旧样本很快失效；这样 advantage 与行为策略的一致性较好，但同一批交互数据只能有限次用于更新，样本效率偏低。SAC 是 off-policy 方法，\texttt{\_update\_policy} 每次从 replay buffer 中采样 transition，可以反复利用历史数据，因此理论样本效率更高；代价是它依赖 bootstrapping 的 critic target，稳定性不仅取决于 actor 更新，还取决于 soft Bellman backup、target critic、double critic 和 replay buffer 中数据分布的质量。
+
+从实现复杂度看，PPO 的核心难点集中在 clipped surrogate objective、advantage/return 计算、minibatch 多轮更新以及 value clip、entropy bonus 等实现细节之间的尺度配合。它的更新形式相对直接，但对 \texttt{eps\_clip}、学习率、\texttt{advan\_norm}、\texttt{return\_scaling} 和每轮采样量比较敏感。SAC 的组件更多：actor、double critic、target critic、temperature、replay buffer 和 target update 都会影响训练；其中 soft Bellman target 中的 $Q-\alpha\log\pi$ 同时改变 critic 学习目标和 actor 优化方向，所以实现复杂度和调参面更大。固定 temperature 时，$\alpha$ 对探索强度的影响很直接；自动 temperature 虽然可以减少手动选择 $\alpha$ 的压力，但又引入 temperature loss 和目标熵设置问题。
+
+探索机制上，PPO 的 entropy bonus 是附加在总 loss 上的辅助正则项：
+\[
+    \mathcal L_{\mathrm{PPO}}
+    =
+    \mathcal L_{\mathrm{actor}}
+    +
+    c_v\mathcal L_{\mathrm{critic}}
+    -
+    c_H\mathcal H(\pi_\theta).
+\]
+它主要通过 \texttt{entropy\_coef} 延缓策略过早确定化，但 PPO 的主目标仍是 clipped surrogate。SAC 则把 entropy 放进最大熵目标，critic target 中有 $-\alpha\log\pi(a'|s')$，actor loss 中有 $\alpha\log\pi(a|s)-Q(s,a)$。因此在 SAC 中，随机性不是额外加上的训练技巧，而是 soft Q 定义和策略改进目标的一部分。PPO 的随机性控制更像“在策略梯度外加探索约束”，SAC 的随机性控制则是“直接改变最优策略应当优化的目标”。
+
+实验结果必须分环境讨论。PPO baseline 当前快照有 Hopper-v5、Walker2d-v5、HalfCheetah-v5 的 seed=0 曲线。Hopper-v5 最终测试平均回报约 $805.86$，最大约 $1969.59$；Walker2d-v5 最终约 $993.90$，最大约 $1476.12$；HalfCheetah-v5 最终约 $1391.88$，也是当前最大值。三者都显示出从低回报向较高回报上升的学习趋势，但 Hopper 和 Walker2d 有从峰值回落的现象，HalfCheetah 的 critic loss 明显更高。SAC baseline 当前只有 Hopper-v5 seed=0 的可用 batch\_size=256 曲线，最终约 $51.11$，从约 $27.99$ 上升到 $51.11$，但只有两个测试点，不能判断收敛形态和曲线方差。由于 SAC 缺少 Walker2d-v5 与 HalfCheetah-v5 baseline 曲线，temperature 消融也只有 step 0 点，因此无法做完整三环境 PPO/SAC 横向排序。
+
+在唯一可交叉比较的 Hopper-v5 上，PPO 当前 baseline 快照回报高于 SAC batch\_size=256 短跑；PPO 曲线的测试点更多，也达到过更高峰值。但这个比较仍然不是严格公平比较：二者的总环境交互量、并行采样方式、测试间隔和日志点数不同，而且都只有 seed=0；PPO baseline 也只是 2026-08-15 14:11 汇总出的当前可用快照。因此实验支持的结论只能是“在当前已有 Hopper-v5 记录中，PPO 这条 baseline 曲线表现更高，SAC 这条短跑只显示早期上升”，不能推出 PPO 在统计意义上优于 SAC。
 
 \section{总结与反思}
-\begin{enumerate}
-    \item 通过实现 PPO，你对 clipped surrogate objective 是否有了新的理解？
-    \item 通过实现 SAC，你对最大熵强化学习是否有了新的认识？
-\end{enumerate}
+本次实现中最容易出错的地方首先是 PPO 的概率比和 advantage 处理。PPO 的 clipped surrogate objective 不是裁剪动作或简单裁剪梯度，而是在 $r_t(\theta)\hat A_t$ 与 clipped 版本之间取较保守的一项。正 advantage 样本不能无限提高动作概率，负 advantage 样本也不能无限压低动作概率；这给 on-policy batch 上的策略更新加了保守约束。对应到实现，\texttt{old\_log\_probs} 的形状、\texttt{ratios} 的数值稳定性、advantage normalization、value clip 和 entropy bonus 的符号都容易造成不易察觉的错误。当前日志中 \texttt{clip\_fraction} 较低、\texttt{approx\_kl} 不大，说明这些 baseline 没有出现特别激进的策略漂移，但这不等于所有超参数下都稳定。
+
+SAC 中最需要小心的是 soft Bellman backup 和 actor 更新的耦合。target 中的 $-\alpha\log\pi(a'|s')$、actor loss 中的 $\alpha\log\pi(a|s)-Q(s,a)$、double critic 的 $\min(Q_1,Q_2)$、target critic 的软更新共同决定训练稳定性。若错误地使用 buffer 里的旧动作更新 actor，或者让 temperature 梯度错误传进 critic/actor loss，都可能偏离 SAC 的优化目标。temperature 对探索强度的影响也最直接：$\alpha$ 较大时策略会更重视熵，探索更强但利用可能变慢；$\alpha$ 较小时更偏利用，但可能降低探索。当前 temperature 消融没有训练后曲线，所以这里只能作为理论解释，不能给出经验排序。
+
+实验中最明显的现象是：PPO 在 Hopper-v5、Walker2d-v5 和 HalfCheetah-v5 的 seed=0 baseline 上都出现了回报提升，但稳定性形态不同。Hopper-v5 和 Walker2d-v5 的 value loss 已经较低，却存在最终回报低于峰值的回落；HalfCheetah-v5 最终回报较高，但 critic loss 仍偏大，说明价值拟合还没有同样平稳。SAC 的 Hopper-v5 baseline 只显示早期从约 $27.99$ 到 $51.11$ 的上升，曲线点太少，不能判断后续是否会继续提高或震荡。继续改进时，优先级应当是补齐 PPO 和 SAC 在三个环境上的 seed $0,1,2$ 完整 baseline，并统一记录总环境交互量；其次补 SAC temperature 消融的完整训练曲线，把 PPO implementation details 消融扩展到更长训练或更多 seed，并补充每条曲线的均值/标准差、最终若干测试点平均回报、最好回报、AUC 或样本效率指标。只有这些指标补齐后，PPO 与 SAC 的收敛速度、最终回报和方差比较才更可靠。
 \end{document}
