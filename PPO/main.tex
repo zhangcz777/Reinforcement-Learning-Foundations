@@ -1,5 +1,13 @@
 \documentclass{article}
 \usepackage{xeCJK}% 导入xeCJK宏包，用于支持中文
+% 使用系统内可随 PDF 嵌入的中文字体，避免依赖阅读器的 CJK 回退字体。
+\setCJKmainfont{Deng.ttf}[
+    Path=C:/Windows/Fonts/,
+    BoldFont=Dengb.ttf,
+    AutoFakeSlant=0.2
+]
+\setCJKsansfont{Dengb.ttf}[Path=C:/Windows/Fonts/]
+\setCJKmonofont{Deng.ttf}[Path=C:/Windows/Fonts/]
 \usepackage{xcolor} 
 \usepackage[normalem]{ulem}
 %\setCJKmainfont{Adobe Heiti Std}
@@ -15,6 +23,7 @@
 \usepackage{geometry} % 导入geometry宏包以调整页边距
 \usepackage{listings} %导入listings宏包以插入代码
 \usepackage{tcolorbox}
+\usepackage{xurl}
 \lstset{
     backgroundcolor=\color{white},   % 背景色
     basicstyle=\ttfamily\footnotesize,    % 字体设置
@@ -38,7 +47,7 @@
     left=3cm, % 左边距
     right=3cm, % 右边距
     top=1.5cm, % 上边距
-    bottom=2.5cm % 下边距
+    bottom=1.8cm % 下边距；避免末页仅残留一行正文
 }
 
 \title{PPO 与 SAC 实验报告}
@@ -46,13 +55,14 @@
 \date{\today}
 
 \begin{document}
+\sloppy
 \maketitle
 本次实验的目标是实现并分析两类经典深度强化学习算法：\textbf{PPO（Proximal Policy Optimization，https://arxiv.org/abs/1707.06347）} 与 \textbf{SAC（Soft Actor-Critic，https://arxiv.org/abs/1801.01290）}。PPO 是一种 on-policy 策略梯度方法，通过 clipped surrogate objective 限制单次策略更新幅度；SAC 是一种 off-policy 最大熵强化学习方法，在优化回报的同时显式鼓励策略保持足够熵，从而提升探索能力和训练稳定性。
 
 \section{PPO 实验报告}
 
 \subsection{代码补全}
-本次 PPO 的主要补全位置在 \texttt{PPO/rlfromscratch/algorithm/ppo.py} 中的 \texttt{\_update\_with\_minibatch} 和 \texttt{\_update\_policy}。前者负责对一个 minibatch 计算 actor、critic 和 entropy 三部分 loss 并执行反向传播；后者负责从 \texttt{ReplayBuffer} 或 \texttt{TrajectoryRollout} 中整理有效样本，计算 return 与 advantage，再按 \texttt{update\_epochs} 和 \texttt{minibatch\_size} 多轮更新。
+本次 PPO 的主要补全位置在 \path{PPO/rlfromscratch/algorithm/ppo.py} 中的 \texttt{\_update\_with\_minibatch} 和 \texttt{\_update\_policy}。前者负责对一个 minibatch 计算 actor、critic 和 entropy 三部分 loss 并执行反向传播；后者负责从 \texttt{ReplayBuffer} 或 \texttt{TrajectoryRollout} 中整理有效样本，计算 return 与 advantage，再按 \texttt{update\_epochs} 和 \texttt{minibatch\_size} 多轮更新。
 
 \subsubsection{Clipped surrogate objective 的代码实现}
 在 \texttt{\_update\_with\_minibatch} 中，旧策略采样时保存的对数概率来自 buffer 中的 \texttt{old\_log\_probs}，当前策略重新计算
@@ -85,9 +95,10 @@
 \]
 在代码中对应
 \[
-    \texttt{surrogate = ratios * advantages},
-    \qquad
-    \texttt{clipped\_surrogate = clipped\_ratios * advantages}.
+    \begin{aligned}
+    \texttt{surrogate} &= \texttt{ratios * advantages},\\
+    \texttt{clipped\_surrogate} &= \texttt{clipped\_ratios * advantages}.
+    \end{aligned}
 \]
 PPO 希望最大化
 \[
@@ -140,17 +151,15 @@ PPO 希望最大化
 
 总 loss 中 entropy 的符号为负：
 \[
+    \begin{aligned}
     \texttt{entropy\_bonus}
-    =
-    \texttt{entropy\_coef}\cdot \texttt{entropy},
-    \qquad
+    &={}
+    \texttt{entropy\_coef}\cdot \texttt{entropy},\\
     \texttt{total\_loss}
-    =
-    \texttt{actor\_loss}
-    +
-    \texttt{value\_coef}\cdot \texttt{critic\_loss}
-    -
-    \texttt{entropy\_bonus}.
+    ={}& \texttt{actor\_loss}\\
+    &+\texttt{value\_coef}\cdot \texttt{critic\_loss}
+    -\texttt{entropy\_bonus}.
+    \end{aligned}
 \]
 由于优化器最小化 \texttt{total\_loss}，减去 entropy bonus 等价于鼓励更大的策略熵。若 \texttt{entropy\_coef} 过大，策略会长期保持过强随机性，动作选择难以及时利用已学到的高回报模式，收敛速度和最终性能都可能受损；若 \texttt{entropy\_coef} 过小，探索激励不足，策略可能过早变得确定，尤其在 MuJoCo 这类连续控制环境中更容易陷入局部策略。当前配置文件中 \texttt{use\_entropy\_loss=true}，而 \texttt{entropy\_coef} 的具体数值决定该项在总 loss 中的实际强度。
 
@@ -341,7 +350,11 @@ soft Bellman backup 在代码中写作
 \]
 对应实现为
 \[
-    \texttt{target\_q = rewards + nstep\_gamma * (1 - dones) * (next\_q - alpha\_detached * next\_log\_probs)} .
+    \begin{aligned}
+    \texttt{target\_q}={}&\texttt{rewards} + \texttt{nstep\_gamma}\\
+    &\cdot(1-\texttt{dones})
+    \cdot(\texttt{next\_q}-\texttt{alpha\_detached}\cdot\texttt{next\_log\_probs}).
+    \end{aligned}
 \]
 其中 \texttt{next\_actions, next\_log\_probs = self.agent.resample\_action(next\_states)} 使用当前策略在下一状态重新采样动作；若 \texttt{use\_target=true}，\texttt{next\_q} 来自 target critic，否则来自当前 critic。由于 $\log\pi_\theta(a'|s')$ 通常为负，$-\alpha\log\pi$ 是熵奖励项：它把“下一状态下保持足够随机性”的价值计入 target，使 critic 学到的是 soft Q，而不是普通的只追求环境回报的 Q。
 
@@ -462,17 +475,17 @@ SAC 基础实验脚本为 \texttt{rlfromscratch/scripts/run\_sac\_baseline\_mujo
 
 \begin{table}[H]
 \centering
-\small
-\setlength{\tabcolsep}{2pt}
+\footnotesize
+\setlength{\tabcolsep}{1pt}
 \begin{tabular}{|p{1.7cm}|p{1.2cm}|p{1.4cm}|p{1.6cm}|p{1.6cm}|p{5.3cm}|}
 \hline
-环境 & Seed & init\_temp & learn\_temp & batch\_size & 其他关键超参数与当前数据状态 \\
+环境 & Seed & \shortstack{init\_\\temp} & \shortstack{learn\_\\temp} & \shortstack{batch\_\\size} & 其他关键超参数与当前数据状态 \\
 \hline
-Hopper-v5 & 当前仅 0 & 0.2 & false & 256 & 可用主记录为 \texttt{Hopper-v5-SAC/2026-08-13\_16-44-26}：total\_epoch=1000, interact\_per\_epoch=1, test\_interval=500, train\_log\_interval=100, target\_update\_interval=1, target\_update\_tau=0.005, double\_critic=true。 \\
+Hopper-\allowbreak v5 & 当前仅 0 & 0.2 & false & 256 & 可用主记录为 \path{Hopper-v5-SAC/2026-08-13_16-44-26}：total\_epoch=1000, interact\_per\_epoch=1, test\_interval=500, train\_log\_interval=100, target\_update\_interval=1, target\_update\_tau=0.005, double\_critic=true。 \\
 \hline
-Walker2d-v5 & 计划 0/1/2 & 0.2 & false & 256 & 计划配置与 Hopper-v5 相同；当前没有可用输出目录和 reward scalar。 \\
+Walker2d-\allowbreak v5 & 计划 0/1/2 & 0.2 & false & 256 & 计划配置与 Hopper-v5 相同；当前没有可用输出目录和 reward scalar。 \\
 \hline
-HalfCheetah-v5 & 计划 0/1/2 & 0.2 & false & 256 & 计划配置与 Hopper-v5 相同；当前没有可用输出目录和 reward scalar。 \\
+\shortstack{HalfCheetah\\-v5} & 计划 0/1/2 & 0.2 & false & 256 & 计划配置与 Hopper-v5 相同；当前没有可用输出目录和 reward scalar。 \\
 \hline
 \end{tabular}
 \caption{SAC 基础实验超参数记录表}
